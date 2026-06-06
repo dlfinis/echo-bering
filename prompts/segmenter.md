@@ -16,6 +16,10 @@ Duración total: {{VIDEO_TOTAL_DURATION}}
 # TAREA
 Analiza la transcripción y divídela en capítulos temáticos coherentes.
 Cada capítulo debe tener un tema claro y ser útil como unidad de aprendizaje independiente.
+No fuerces divisiones artificiales; prioriza la coherencia temática y el desarrollo de ideas completas.
+Cada capítulo debe representar un tema desarrollado, no fragmentos o párrafos aislados.
+
+Devuelve un array JSON con la estructura EXACTA definida abajo.
 
 Devuelve un array JSON con la estructura EXACTA definida abajo.
 El JSON debe ser válido, sin comentarios, sin markdown, sin texto adicional fuera del JSON.
@@ -65,6 +69,9 @@ El JSON debe ser válido, sin comentarios, sin markdown, sin texto adicional fue
 VIDEO_TITLE: "Introducción a Python"
 VIDEO_TOPIC: "Fundamentos de programación en Python"
 VIDEO_TOTAL_DURATION: 00:30:00
+{{#TARGET_CHAPTERS}}
+Número objetivo de capítulos: 3
+{{/TARGET_CHAPTERS}}
 FULL_TRANSCRIPT: "Bienvenidos a este curso de Python. Empecemos por lo básico. Python es un lenguaje de programación interpretado... [más contenido] ... Ahora veamos las funciones. Las funciones son bloques de código reutilizables..."
 
 # EJEMPLO DE SALIDA
