@@ -456,3 +456,343 @@ class TestChapterSegmenterConfidence:
 
         result = _check_needs_review(0.7, threshold=0.7)
         assert result is False
+
+
+class TestPreferredChaptersHardCeiling:
+    """Regression tests for preferred_chapters as a HARD CEILING.
+
+    Background: prior logic let `preferred_chapters` fall back to hierarchical
+    segmentation when the transcript exceeded 120K chars, which caused the LLM
+    to ignore the user's target and produce 2-3 chapters per ~20K block. The
+    fix forces single-pass segmentation whenever preferred_chapters is set,
+    regardless of transcript length.
+    """
+
+    def _make_segmenter(self, mock_llm, tmp_path, preferred_chapters=None):
+        """Create a segmenter with a minimal prompt that supports guidance."""
+        prompt_body = (
+            "Title: {{VIDEO_TITLE}}\n"
+            "Duration: {{VIDEO_TOTAL_DURATION}}\n"
+            "{{PREFERRED_CHAPTERS_BLOCK}}\n"
+            "{{FULL_TRANSCRIPT}}\n"
+            "{{CHAPTER_GUIDANCE}}\n"
+        )
+        # Both prompts because the default CleanTranscriptProcessor (no word
+        # timestamps, no segments) selects segmenter-basic.md.
+        (tmp_path / "segmenter.md").write_text(prompt_body)
+        (tmp_path / "segmenter-basic.md").write_text(prompt_body)
+        return ChapterSegmenter(
+            llm_provider=mock_llm,
+            prompt_manager=PromptManager(prompts_dir=tmp_path),
+            prompt_filename="segmenter.md",
+            preferred_chapters=preferred_chapters,
+        )
+
+    def _make_long_transcript(self, char_count: int, duration_s: float = 5 * 3600 + 24 * 60):
+        """Build a TranscriptResult with text of the requested length."""
+        from src.providers.asr.base import TranscriptResult
+        text = ("texto del instructor sobre implantes dentales. " * (char_count // 40 + 1))[:char_count]
+        return TranscriptResult(
+            text=text,
+            confidence=0.9,
+            words=[],
+            duration_s=duration_s,
+            provider="mock",
+            model="mock",
+        )
+
+    @pytest.mark.asyncio
+    async def test_preferred_chapters_forces_single_pass_on_long_transcript(self, tmp_path):
+        """preferred_chapters=12 with a 5h transcript must use single-pass, NOT hierarchical."""
+        mock_llm = MagicMock()
+
+        async def fake_single_pass(self_seg, prepared_text, transcript, *_args, **_kwargs):
+            return [
+                Chapter(
+                    number=1,
+                    title="Tema único",
+                    start_time="00:00:00.000",
+                    end_time="05:24:00.000",
+                    start_seconds=0.0,
+                    end_seconds=transcript.duration_s,
+                    confidence=0.9,
+                    transcript="",
+                )
+            ]
+
+        async def fake_hierarchical(self_seg, prepared_text, transcript, *_args, **_kwargs):
+            return [
+                Chapter(
+                    number=i,
+                    title=f"Cap {i}",
+                    start_time="00:00:00.000",
+                    end_time="00:11:00.000",
+                    start_seconds=(i - 1) * 660.0,
+                    end_seconds=i * 660.0,
+                    confidence=0.9,
+                    transcript="",
+                )
+                for i in range(1, 31)
+            ]
+
+        with patch.object(
+            ChapterSegmenter, "_segment_standard", new=fake_single_pass
+        ), patch.object(
+            ChapterSegmenter, "_segment_hierarchical", new=fake_hierarchical
+        ):
+            segmenter = self._make_segmenter(mock_llm, tmp_path, preferred_chapters=12)
+            transcript = self._make_long_transcript(char_count=130_000, duration_s=5 * 3600 + 24 * 60)
+            chapters = await segmenter.segment(
+                transcript=transcript,
+                video_title="Curso Implantes",
+                video_topic="Odontología",
+                video_total_duration="05:24:00",
+            )
+
+        assert len(chapters) == 1, (
+            "preferred_chapters=12 with a 5h transcript must use single-pass "
+            "(producing ~12 chapters), NOT hierarchical (which would produce ~30)."
+        )
+
+    @pytest.mark.asyncio
+    async def test_no_preferred_chapters_still_uses_hierarchical_on_long_transcript(self, tmp_path):
+        """Without preferred_chapters, long transcripts still go hierarchical."""
+        mock_llm = MagicMock()
+
+        async def fake_single_pass(self_seg, prepared_text, transcript, *_args, **_kwargs):
+            return [
+                Chapter(
+                    number=1, title="Solo",
+                    start_time="00:00:00.000", end_time="00:00:01.000",
+                    start_seconds=0.0, end_seconds=1.0,
+                    confidence=0.9, transcript="",
+                )
+            ]
+
+        async def fake_hierarchical(self_seg, prepared_text, transcript, *_args, **_kwargs):
+            return [
+                Chapter(
+                    number=1, title="Block 1",
+                    start_time="00:00:00.000", end_time="00:30:00.000",
+                    start_seconds=0.0, end_seconds=1800.0,
+                    confidence=0.9, transcript="",
+                )
+            ]
+
+        with patch.object(
+            ChapterSegmenter, "_segment_standard", new=fake_single_pass
+        ), patch.object(
+            ChapterSegmenter, "_segment_hierarchical", new=fake_hierarchical
+        ):
+            segmenter = self._make_segmenter(mock_llm, tmp_path, preferred_chapters=None)
+            transcript = self._make_long_transcript(char_count=130_000)
+            chapters = await segmenter.segment(
+                transcript=transcript,
+                video_title="No target",
+                video_topic="Misc",
+                video_total_duration="05:00:00",
+            )
+
+        assert len(chapters) == 1
+        assert chapters[0].title == "Block 1"
+
+    def test_rendered_prompt_with_preferred_chapters_is_hard_ceiling(self, tmp_path):
+        """The rendered prompt must contain 'MÁXIMO' when preferred_chapters is set."""
+        segmenter = self._make_segmenter(MagicMock(), tmp_path, preferred_chapters=12)
+        out = segmenter._render_chapter_guidance(
+            "{{PREFERRED_CHAPTERS_BLOCK}} {{CHAPTER_GUIDANCE}}",
+            "05:24:00",
+        )
+
+        assert "MÁXIMO" in out, (
+            "Rendered prompt must contain 'MÁXIMO' so the LLM treats "
+            "preferred_chapters as a HARD CEILING."
+        )
+        assert "NUNCA generes más de 12" in out, (
+            "Rendered prompt must explicitly forbid generating more than 12 chapters."
+        )
+        assert "TECHO ESTRICTO" in out, (
+            "Rendered prompt must label preferred_chapters as a STRICT ceiling."
+        )
+        assert "Genera entre 9 y 12 capítulos" in out, (
+            "Rendered prompt must give the LLM a tight range (target-3 .. target)."
+        )
+
+    def test_rendered_prompt_without_preferred_chapters_uses_duration_heuristic(self, tmp_path):
+        """Without preferred_chapters, prompt falls back to duration heuristic."""
+        segmenter = self._make_segmenter(MagicMock(), tmp_path, preferred_chapters=None)
+        out = segmenter._render_chapter_guidance(
+            "{{PREFERRED_CHAPTERS_BLOCK}} {{CHAPTER_GUIDANCE}}",
+            "05:24:00",  # 5h24m → > 2h branch
+        )
+
+        assert "MÁXIMO" not in out
+        assert "no especificado" in out
+        assert "más de 2 horas" in out
+
+    @pytest.mark.asyncio
+    async def test_post_parse_warning_logged_when_llm_exceeds_target(self, tmp_path, caplog):
+        """When the LLM returns MORE chapters than preferred_chapters, a warning is logged."""
+        import logging
+        from src.providers.asr.base import TranscriptResult
+        from src.providers.llm.base import LLMResponse
+
+        mock_llm = MagicMock()
+        mock_llm.generate = AsyncMock(
+            return_value=LLMResponse(
+                text=json.dumps([
+                    {
+                        "number": i,
+                        "title": f"Cap {i}",
+                        "start_time": "00:00:00.000",
+                        "end_time": "00:10:00.000",
+                        "start_seconds": (i - 1) * 600.0,
+                        "end_seconds": i * 600.0,
+                        "confidence": 0.9,
+                        "transcript": "x",
+                    }
+                    for i in range(1, 20)  # 19 chapters vs target=12 → over budget
+                ]),
+                usage={},
+                provider="mock",
+                model="mock",
+            )
+        )
+
+        segmenter = self._make_segmenter(mock_llm, tmp_path, preferred_chapters=12)
+        transcript = TranscriptResult(
+            text="texto corto",
+            confidence=0.9,
+            words=[],
+            duration_s=3600.0,
+            provider="mock",
+            model="mock",
+        )
+        with caplog.at_level(logging.WARNING, logger="src.processors.segmenter"):
+            chapters = await segmenter.segment(
+                transcript=transcript,
+                video_title="Test",
+                video_topic="Test",
+                video_total_duration="01:00:00",
+            )
+
+        assert len(chapters) == 19
+        assert any(
+            "user requested ~12" in record.message and "returned 19" in record.message
+            for record in caplog.records
+        ), f"Expected over-target warning not found. Records: {[r.message for r in caplog.records]}"
+
+    @pytest.mark.asyncio
+    async def test_post_parse_no_warning_when_at_or_below_target(self, tmp_path, caplog):
+        """When the LLM returns exactly the target, no warning is logged."""
+        import logging
+        from src.providers.asr.base import TranscriptResult
+        from src.providers.llm.base import LLMResponse
+
+        mock_llm = MagicMock()
+        mock_llm.generate = AsyncMock(
+            return_value=LLMResponse(
+                text=json.dumps([
+                    {
+                        "number": i,
+                        "title": f"Cap {i}",
+                        "start_time": "00:00:00.000",
+                        "end_time": "00:10:00.000",
+                        "start_seconds": (i - 1) * 600.0,
+                        "end_seconds": i * 600.0,
+                        "confidence": 0.9,
+                        "transcript": "x",
+                    }
+                    for i in range(1, 13)  # exactly 12 chapters
+                ]),
+                usage={},
+                provider="mock",
+                model="mock",
+            )
+        )
+
+        segmenter = self._make_segmenter(mock_llm, tmp_path, preferred_chapters=12)
+        transcript = TranscriptResult(
+            text="texto corto",
+            confidence=0.9,
+            words=[],
+            duration_s=7200.0,
+            provider="mock",
+            model="mock",
+        )
+        with caplog.at_level(logging.WARNING, logger="src.processors.segmenter"):
+            chapters = await segmenter.segment(
+                transcript=transcript,
+                video_title="Test",
+                video_topic="Test",
+                video_total_duration="02:00:00",
+            )
+
+        assert len(chapters) == 12
+        over_target_warnings = [
+            r for r in caplog.records
+            if "user requested ~" in r.message
+        ]
+        assert over_target_warnings == [], (
+            f"Did not expect over-target warning. Got: {[r.message for r in over_target_warnings]}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_post_parse_no_warning_when_preferred_chapters_unset(self, tmp_path, caplog):
+        """When preferred_chapters is None, no over-target warning is logged (even if many chapters)."""
+        import logging
+        from src.providers.asr.base import TranscriptResult
+        from src.providers.llm.base import LLMResponse
+
+        mock_llm = MagicMock()
+        mock_llm.generate = AsyncMock(
+            return_value=LLMResponse(
+                text=json.dumps([
+                    {
+                        "number": i,
+                        "title": f"Cap {i}",
+                        "start_time": "00:00:00.000",
+                        "end_time": "00:05:00.000",
+                        "start_seconds": (i - 1) * 300.0,
+                        "end_seconds": i * 300.0,
+                        "confidence": 0.9,
+                        "transcript": "x",
+                    }
+                    for i in range(1, 25)
+                ]),
+                usage={},
+                provider="mock",
+                model="mock",
+            )
+        )
+
+        segmenter = self._make_segmenter(mock_llm, tmp_path, preferred_chapters=None)
+        transcript = TranscriptResult(
+            text="texto corto",
+            confidence=0.9,
+            words=[],
+            duration_s=7200.0,
+            provider="mock",
+            model="mock",
+        )
+        with caplog.at_level(logging.WARNING, logger="src.processors.segmenter"):
+            await segmenter.segment(
+                transcript=transcript,
+                video_title="Test",
+                video_topic="Test",
+                video_total_duration="02:00:00",
+            )
+
+        over_target_warnings = [
+            r for r in caplog.records
+            if "user requested ~" in r.message
+        ]
+        assert over_target_warnings == []
+
+
+class TestPromptManagerPromptsDir:
+    """Verify PromptManager accepts the `prompts_dir` keyword (used by tests)."""
+
+    def test_accepts_prompts_dir_kwarg(self, tmp_path):
+        manager = PromptManager(prompts_dir=tmp_path)
+        assert manager.prompts_dir == tmp_path

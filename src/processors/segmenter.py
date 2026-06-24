@@ -189,18 +189,19 @@ class ChapterSegmenter:
         logger.info(f"Prepared transcript length: {len(prepared_text)} characters")
         logger.info(f"First 200 chars of prepared text: {prepared_text[:200]}")
         
-        # For long transcripts with a user-defined target, prefer a single-pass
-        # segmentation so the LLM can group chapters thematically across the whole video.
-        # Hierarchical segmentation (block-based) is kept as a fallback when no
-        # preferred_chapters is provided OR the transcript is extremely large.
+        # When the user specifies `preferred_chapters`, ALWAYS use single-pass
+        # segmentation so the LLM can group chapters thematically across the whole
+        # video. Hierarchical segmentation splits the transcript into equal-sized
+        # time blocks, which causes the LLM to ignore the target count and produce
+        # roughly equal-duration chapters instead.
+        #
+        # Hierarchical mode is reserved for transcripts without a user-defined target,
+        # where it remains a reasonable fallback.
         long_threshold = 30000
-        very_long_threshold = 120000  # ~2h of transcript prepared text
 
-        if len(prepared_text) > long_threshold and (
-            self.preferred_chapters is None or len(prepared_text) > very_long_threshold
-        ):
+        if len(prepared_text) > long_threshold and self.preferred_chapters is None:
             logger.info(
-                "Long transcript detected (%d chars) and no preferred_chapters or very long, "
+                "Long transcript detected (%d chars) and no preferred_chapters set; "
                 "using hierarchical segmentation",
                 len(prepared_text),
             )
@@ -210,8 +211,8 @@ class ChapterSegmenter:
 
         if len(prepared_text) > long_threshold and self.preferred_chapters is not None:
             logger.info(
-                "Long transcript detected (%d chars) BUT preferred_chapters=%d is set; "
-                "using single-pass segmentation to preserve thematic grouping",
+                "Long transcript detected (%d chars) with preferred_chapters=%d; "
+                "using single-pass segmentation to honor the user's target",
                 len(prepared_text),
                 self.preferred_chapters,
             )
@@ -279,7 +280,19 @@ class ChapterSegmenter:
                 # (not from the LLM response — the LLM prompt tells the model NOT
                 # to include the transcript, to avoid max_tokens truncation).
                 chapters = self._assign_transcripts(chapters, transcript, prepared_text)
-                return self._apply_confidence_flags(chapters)
+                chapters = self._apply_confidence_flags(chapters)
+
+                if self.preferred_chapters is not None:
+                    over = len(chapters) - self.preferred_chapters
+                    if over > 0:
+                        logger.warning(
+                            "Segmenter returned %d chapters but user requested ~%d. "
+                            "Consider lowering preferred_chapters, re-running with --force, "
+                            "or splitting the video.",
+                            len(chapters), self.preferred_chapters,
+                        )
+
+                return chapters
 
             except (json.JSONDecodeError, ValueError, KeyError, TypeError) as e:
                 last_error = e
@@ -547,18 +560,18 @@ class ChapterSegmenter:
         total_seconds = self._parse_hms_duration(total_duration)
         if self.preferred_chapters is not None:
             preferred_block = (
-                f"Número de capítulos objetivo (recomendación del usuario): **{self.preferred_chapters}**\n"
-                f"Este es un OBJETIVO FLEXIBLE: el LLM puede generar MENOS capítulos si el contenido "
-                f"tiene menos temas naturales, pero no debe exceder este número en más de ~20%."
+                f"Número de capítulos objetivo (objetivo ESTRICTO del usuario): **{self.preferred_chapters}**\n"
+                f"REGLA: debes generar entre {max(1, self.preferred_chapters - 3)} y {self.preferred_chapters} capítulos.\n"
+                f"NUNCA generes más de {self.preferred_chapters} capítulos. Si el video tiene más temas, "
+                f"agrúpalos en capítulos más amplios. El número es un TECHO ESTRICTO, no una sugerencia."
             )
             chapter_guidance = (
-                f"- **El usuario pidió ~{self.preferred_chapters} capítulos**. Intenta acercarte a ese número.\n"
-                f"- Si el contenido solo tiene {max(1, self.preferred_chapters - 3)} temas reales, genera {max(1, self.preferred_chapters - 3)} capítulos "
-                f"(es mejor tener MENOS capítulos bien agrupados que muchos fragmentados).\n"
-                f"- Si el contenido tiene más temas de los que el target permite, mantén el target y agrupa "
-                f"temas relacionados en capítulos temáticos más amplios (ej: 'Diseño CAD completo' en lugar de "
-                f"'diseño de margen', 'diseño de spacer', 'diseño de hombro' por separado).\n"
-                f"- Prioriza SIEMPRE la coherencia temática sobre el número exacto."
+                f"- **El usuario pidió EXACTAMENTE ~{self.preferred_chapters} capítulos como MÁXIMO**.\n"
+                f"- Genera entre {max(1, self.preferred_chapters - 3)} y {self.preferred_chapters} capítulos.\n"
+                f"- Si el contenido tiene muchos temas, agrúpalos en capítulos temáticos más amplios.\n"
+                f"- Es MUCHO mejor tener MENOS capítulos bien definidos que MÁS capítulos fragmentados.\n"
+                f"- NO dividas en bloques temporales iguales (ej: 30 caps de 11 min cada uno = MAL).\n"
+                f"- Ejemplo: si pediste 12 caps para un video de 5 horas, cada cap puede durar 20-40 min."
             )
         else:
             preferred_block = (
