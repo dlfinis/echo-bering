@@ -20,8 +20,12 @@ preferred_chapters: 12
 max_budget_usd: 5.00
 
 # Groq has a 25MB upload limit per request, so chunking is required.
-# 8 minutes at 16kHz mono ≈ 15MB.
-chunk_duration_minutes: 8
+# Chunks are resampled to 16kHz mono s16 PCM (32 KB/s) by ffmpeg, so:
+#   5 min → ~9.6 MB,  8 min → ~15.4 MB,  10 min → ~19.2 MB.
+# We use 5 min as a conservative ceiling that leaves headroom for multipart
+# form overhead, JSON encoding, and any container/metadata bloat — never
+# risking a 413 Payload Too Large response from Groq.
+chunk_duration_minutes: 5
 chunk_overlap_seconds: 5
 keep_checkpoints: true
 

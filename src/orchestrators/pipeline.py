@@ -398,21 +398,27 @@ class PipelineOrchestrator:
 
     def _get_optimal_chunk_duration(self, provider: str) -> int:
         """Get optimal chunk duration based on provider constraints.
-        
+
+        Chunks are resampled to 16kHz mono s16 PCM by ffmpeg → ~32 KB/s.
+        At 5 minutes this is ~9.6 MB, leaving headroom under Groq's 25 MB
+        hard limit even after multipart/JSON overhead. Larger values (e.g.
+        8 min → ~15 MB) can hit 413 Payload Too Large once envelope overhead
+        is included.
+
         Args:
             provider: ASR provider name.
-            
+
         Returns:
             Optimal chunk duration in minutes.
         """
-        # Provider-specific optimal durations based on constraints
+        # Provider-specific optimal durations based on upload/size constraints
         provider_durations = {
-            "groq": 8,      # Conservative for 25MB limit
-            "assemblyai": 30,  # Can handle longer chunks
-            "openai": 25,   # Moderate duration
-            "mlx": 20,      # Local processing, balance memory/performance
+            "groq": 5,        # 25 MB upload limit → keep under 10 MB
+            "assemblyai": 30, # Can handle longer chunks
+            "openai": 25,     # Moderate duration
+            "mlx": 20,        # Local processing, balance memory/performance
         }
-        
+
         duration = provider_durations.get(provider, 20)
         logger.info("Using optimal chunk duration for %s: %d minutes", provider, duration)
         return duration
