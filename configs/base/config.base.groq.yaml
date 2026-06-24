@@ -14,5 +14,5 @@ preferred_chapters: null  # Let content drive chapter count
 chunk_duration_minutes: 12
 chunk_overlap_seconds: 30
 batch_processing: true
-word_timestamps: false
+word_timestamps: true
 segment_timestamps: true

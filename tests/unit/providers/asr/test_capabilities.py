@@ -67,9 +67,9 @@ class TestGroqCapabilities:
         os.environ["GROQ_API_KEY"] = "test-key"
         return GroqASRProvider(api_key="test-key")
 
-    def test_groq_has_no_word_timestamps(self, provider):
-        """Groq does not provide word-level timestamps."""
-        assert provider.capabilities.has_word_timestamps is False
+    def test_groq_has_word_timestamps(self, provider):
+        """Groq provides word-level timestamps via verbose_json + timestamp_granularities."""
+        assert provider.capabilities.has_word_timestamps is True
 
     def test_groq_has_no_diarization(self, provider):
         """Groq does not support speaker diarization."""
@@ -144,12 +144,16 @@ class TestCapabilityValidation:
         _validate_capabilities(provider, ["word_timestamps"])
 
     def test_validate_raises_when_unsupported(self):
-        """Validation raises CapabilityError for unsupported features."""
+        """Validation raises CapabilityError for unsupported features.
+
+        Groq does not support speaker diarization, so we ask for that to verify
+        the error path (word_timestamps is now supported).
+        """
         provider = GroqASRProvider(api_key="test-key")
         with pytest.raises(CapabilityError) as exc_info:
-            _validate_capabilities(provider, ["word_timestamps"])
+            _validate_capabilities(provider, ["speaker_diarization"])
         assert exc_info.value.provider == "groq"
-        assert exc_info.value.missing_feature == "word_timestamps"
+        assert exc_info.value.missing_feature == "speaker_diarization"
         assert "assemblyai" in exc_info.value.suggested_providers
 
     def test_create_asr_provider_with_required_features_passes(self):
@@ -160,11 +164,17 @@ class TestCapabilityValidation:
             )
             assert provider.name == "assemblyai"
 
+    def test_create_asr_provider_groq_with_word_timestamps_passes(self):
+        """Groq now supports word_timestamps and passes the capability check."""
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}):
+            provider = create_asr_provider("groq", required_features=["word_timestamps"])
+            assert provider.name == "groq"
+
     def test_create_asr_provider_with_required_features_fails(self):
         """Factory raises CapabilityError when features not supported."""
         with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}):
             with pytest.raises(CapabilityError):
-                create_asr_provider("groq", required_features=["word_timestamps"])
+                create_asr_provider("groq", required_features=["speaker_diarization"])
 
     def test_create_asr_provider_without_features_works(self):
         """Factory works normally when no features required."""

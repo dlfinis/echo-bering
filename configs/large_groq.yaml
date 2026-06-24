@@ -36,5 +36,5 @@ chunk_overlap_seconds: 5
 keep_checkpoints: true
 
 batch_processing: true
-word_timestamps: false
+word_timestamps: true
 segment_timestamps: true

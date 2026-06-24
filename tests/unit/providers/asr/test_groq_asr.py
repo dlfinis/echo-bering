@@ -31,6 +31,42 @@ class TestGroqASRProvider:
         provider = GroqASRProvider(api_key="test-groq-api-key", model="whisper-large-v3")
         assert provider.model == "whisper-large-v3"
 
+    def test_capabilities_advertise_word_timestamps(self, provider):
+        """Groq provider now advertises word-level timestamps support.
+
+        This is what makes the materializer use the word-level SRT path
+        instead of falling back to text-based timing estimates.
+        """
+        assert provider.capabilities.has_word_timestamps is True
+
+    def test_default_response_format_is_verbose_json(self, provider):
+        """Provider defaults to verbose_json so word/segment timestamps come back."""
+        assert provider._response_format == "verbose_json"
+
+    def test_default_timestamp_granularities_include_word(self, provider):
+        """Provider requests word-level timestamps by default."""
+        assert "word" in provider._timestamp_granularities
+
+    def test_custom_response_format(self):
+        """Caller can override the response_format."""
+        os.environ["GROQ_API_KEY"] = "test-groq-api-key"
+        provider = GroqASRProvider(
+            api_key="test-groq-api-key",
+            response_format="json",
+            timestamp_granularities=[],
+        )
+        assert provider._response_format == "json"
+        assert provider._timestamp_granularities == []
+
+    def test_custom_timestamp_granularities(self):
+        """Caller can override which granularities Groq returns."""
+        os.environ["GROQ_API_KEY"] = "test-groq-api-key"
+        provider = GroqASRProvider(
+            api_key="test-groq-api-key",
+            timestamp_granularities=["segment"],
+        )
+        assert provider._timestamp_granularities == ["segment"]
+
     def test_missing_api_key_raises(self):
         """Missing API key raises PermanentProviderError."""
         with patch.dict(os.environ, {}, clear=True):
@@ -103,6 +139,107 @@ class TestGroqASRProvider:
         assert result.words[0].start == 0.0
         assert result.words[0].end == 0.5
         assert result.words[0].confidence == 0.95
+
+    @pytest.mark.asyncio
+    async def test_transcribe_parses_dict_shaped_words(self, provider, tmp_path):
+        """Real Groq SDK returns words as plain dicts — ensure we parse that shape."""
+        audio_path = tmp_path / "test.wav"
+        audio_path.write_bytes(b"fake audio data")
+
+        mock_response = MagicMock()
+        mock_response.text = "Hola mundo adios"
+        mock_response.language = "es"
+        mock_response.duration = 4.0
+        mock_response.words = [
+            {"word": "Hola", "start": 0.0, "end": 1.0, "probability": 0.95},
+            {"word": "mundo", "start": 1.0, "end": 2.5, "probability": 0.92},
+            {"word": "adios", "start": 3.0, "end": 4.0, "probability": 0.88},
+        ]
+        mock_response.segments = [
+            {"id": 0, "start": 0.0, "end": 2.5, "text": " Hola mundo"},
+            {"id": 1, "start": 3.0, "end": 4.0, "text": " adios"},
+        ]
+
+        mock_client = self._create_mock_client(mock_response)
+
+        with patch("src.providers.asr.groq_asr.Groq", return_value=mock_client):
+            result = await provider.transcribe(str(audio_path))
+
+        assert result.text == "Hola mundo adios"
+        assert len(result.words) == 3
+        assert result.words[0].word == "Hola"
+        assert result.words[0].start == 0.0
+        assert result.words[0].end == 1.0
+        assert result.words[0].confidence == 0.95
+        assert result.words[1].word == "mundo"
+        assert result.words[2].end == 4.0
+        # Confidence averaged across the 3 words
+        assert 0.9 < result.confidence < 0.93
+        # Segments should also be extracted into plain dicts.
+        assert len(result.segments) == 2
+        assert result.segments[0]["start"] == 0.0
+        assert result.segments[0]["end"] == 2.5
+        assert result.segments[1]["text"] == " adios"
+        assert result.duration_s == 4.0
+
+    @pytest.mark.asyncio
+    async def test_transcribe_falls_back_to_segment_words(self, provider, tmp_path):
+        """If top-level words are missing, fall back to segments[].words."""
+        audio_path = tmp_path / "test.wav"
+        audio_path.write_bytes(b"fake audio data")
+
+        mock_response = MagicMock()
+        mock_response.text = "Hello world"
+        mock_response.language = "en"
+        mock_response.duration = 1.0
+        mock_response.words = None
+        mock_response.segments = [
+            {
+                "id": 0,
+                "start": 0.0,
+                "end": 1.0,
+                "text": " Hello world",
+                "words": [
+                    {"word": "Hello", "start": 0.0, "end": 0.5, "probability": 0.95},
+                    {"word": "world", "start": 0.5, "end": 1.0, "probability": 0.92},
+                ],
+            }
+        ]
+
+        mock_client = self._create_mock_client(mock_response)
+
+        with patch("src.providers.asr.groq_asr.Groq", return_value=mock_client):
+            result = await provider.transcribe(str(audio_path))
+
+        assert len(result.words) == 2
+        assert result.words[0].word == "Hello"
+        assert result.words[1].end == 1.0
+
+    @pytest.mark.asyncio
+    async def test_transcribe_skips_malformed_word_entries(self, provider, tmp_path):
+        """Malformed entries must not abort the whole transcript."""
+        audio_path = tmp_path / "test.wav"
+        audio_path.write_bytes(b"fake audio data")
+
+        mock_response = MagicMock()
+        mock_response.text = "valid only"
+        mock_response.language = "en"
+        mock_response.duration = 1.0
+        mock_response.words = [
+            {"word": "valid", "start": 0.0, "end": 0.5, "probability": 0.9},
+            {"word": None, "start": 0.5, "end": 1.0},  # malformed — no text
+            {"word": "only", "start": 0.5, "end": 1.0, "probability": 0.85},
+        ]
+        mock_response.segments = []
+
+        mock_client = self._create_mock_client(mock_response)
+
+        with patch("src.providers.asr.groq_asr.Groq", return_value=mock_client):
+            result = await provider.transcribe(str(audio_path))
+
+        assert len(result.words) == 2
+        assert result.words[0].word == "valid"
+        assert result.words[1].word == "only"
 
     @pytest.mark.asyncio
     async def test_transcribe_without_word_timestamps(self, provider, tmp_path):
@@ -210,6 +347,10 @@ class TestGroqASRProvider:
         assert "file" in call_kwargs
         assert "model" in call_kwargs
         assert call_kwargs["model"] == "whisper-large-v3-turbo"
+        # Word-level timestamps are explicitly requested.
+        assert call_kwargs.get("response_format") == "verbose_json"
+        assert call_kwargs.get("timestamp_granularities") == ["word", "segment"]
+        assert call_kwargs.get("language") == "es"
 
     @pytest.mark.asyncio
     async def test_missing_file_raises_permanent_error(self, provider):
@@ -302,14 +443,14 @@ class TestGroqASRProvider:
 
     def test_extract_duration_from_words_fallback(self, provider):
         """Falls back to last word end time when duration not available."""
-        mock_word = MagicMock()
-        mock_word.end = 15.5
+        from src.providers.asr.base import WordTimestamp
+
+        words = [WordTimestamp(word="hola", start=0.0, end=15.5, confidence=1.0)]
 
         mock_response = MagicMock()
         mock_response.duration = None
-        mock_response.words = [mock_word]
 
-        result = GroqASRProvider._extract_duration(mock_response)
+        result = GroqASRProvider._extract_duration(mock_response, words)
         assert result == 15.5
 
     def test_extract_duration_no_data(self, provider):
@@ -320,3 +461,15 @@ class TestGroqASRProvider:
 
         result = GroqASRProvider._extract_duration(mock_response)
         assert result == 0.0
+
+    def test_extract_duration_dict_word_fallback(self, provider):
+        """Falls back to last dict-shaped word's end when duration missing."""
+        mock_response = MagicMock()
+        mock_response.duration = None
+        mock_response.words = [
+            {"word": "a", "start": 0.0, "end": 1.0},
+            {"word": "b", "start": 1.0, "end": 5.5},
+        ]
+
+        result = GroqASRProvider._extract_duration(mock_response)
+        assert result == 5.5

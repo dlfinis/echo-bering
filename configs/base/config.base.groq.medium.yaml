@@ -13,5 +13,5 @@ max_budget_usd: 1.0
 chunk_duration_minutes: 15
 chunk_overlap_seconds: 30
 batch_processing: true
-word_timestamps: false
+word_timestamps: true
 segment_timestamps: true

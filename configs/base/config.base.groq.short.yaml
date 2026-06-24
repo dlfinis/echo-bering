@@ -11,5 +11,5 @@ max_budget_usd: 0.25
 
 # No chunking needed for short videos
 batch_processing: false
-word_timestamps: false
+word_timestamps: true
 segment_timestamps: true
