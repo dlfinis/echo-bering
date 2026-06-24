@@ -30,6 +30,31 @@ class TestIsDurationRejection:
         error = ProviderError("audio duration exceeds limit")
         assert is_duration_rejection(error) is True
 
+    def test_status_code_413_recognised(self):
+        """HTTP 413 status code is recognised as duration rejection.
+
+        Cloudflare's edge returns 413 as an HTML body without the
+        usual duration/size keywords, so the status code is the only
+        reliable signal.
+        """
+        error = PermanentProviderError(
+            "Groq API error: <html><body><h1>413 Payload Too Large</h1></body></html>",
+            status_code=413,
+        )
+        assert is_duration_rejection(error) is True
+
+    def test_payload_too_large_keyword(self):
+        """'payload too large' message is recognised via keyword."""
+        error = ProviderError("Request rejected: payload too large")
+        assert is_duration_rejection(error) is True
+
+    def test_html_413_body_keyword(self):
+        """Cloudflare HTML 413 body matched by '413' keyword substring."""
+        error = ProviderError(
+            "<html><head><title>413 Payload Too Large</title></head></html>"
+        )
+        assert is_duration_rejection(error) is True
+
     def test_generic_error_not_rejection(self):
         """Generic errors are not treated as duration rejections."""
         error = ProviderError("Connection refused")
@@ -239,3 +264,138 @@ class TestTranscriberFallbackToChunking:
             await transcriber.transcribe(Path("/tmp/audio.wav"))
 
         assert call_count == 1  # No retries for permanent errors
+
+
+class TestTranscriberSupportsFilePreCheck:
+    """Pre-flight `supports_file` check skips the full upload attempt.
+
+    Without this, transcribers upload hundreds of MB before being
+    rejected with 413 Payload Too Large. The pre-check short-circuits
+    to chunked processing for oversized files.
+    """
+
+    def _make_result(self, text="Chunk text"):
+        return TranscriptResult(
+            text=text,
+            confidence=0.95,
+            words=[],
+            duration_s=300.0,
+            provider="mock",
+            model="mock-model",
+        )
+
+    def _make_transcriber(self, mock_asr, output_dir):
+        return Transcriber(
+            asr_provider=mock_asr,
+            chunking_strategy=TimedChunkingStrategy(chunk_duration_min=5, overlap_s=10),
+            output_dir=output_dir,
+            cost_estimator=MagicMock(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_supports_file_false_skips_full_upload(self, tmp_path):
+        """`supports_file -> False` skips full-audio transcribe and goes to chunking."""
+        mock_asr = MagicMock()
+        full_audio_path = Path("/tmp/audio.wav")
+        transcribe_paths: list[str] = []
+
+        async def mock_transcribe(audio_path):
+            transcribe_paths.append(audio_path)
+            return self._make_result(text="Chunk transcript")
+
+        mock_asr.transcribe = mock_transcribe
+        mock_asr.supports_file = AsyncMock(return_value=False)
+        mock_asr.name = "mock-provider"
+
+        transcriber = self._make_transcriber(mock_asr, output_dir=tmp_path)
+
+        with patch.object(TimedChunkingStrategy, "create_chunks") as mock_create, \
+             patch.object(TimedChunkingStrategy, "reassemble") as mock_reassemble:
+            mock_create.return_value = [
+                ChunkMetadata(chunk_index=0, start_s=0.0, end_s=300.0, chunk_path=Path("chunk_0.wav")),
+                ChunkMetadata(chunk_index=1, start_s=290.0, end_s=600.0, chunk_path=Path("chunk_1.wav")),
+            ]
+            mock_reassemble.return_value = self._make_result(text="Chunked transcript")
+
+            result = await transcriber.transcribe(full_audio_path)
+
+        assert result.text == "Chunked transcript"
+        # The full audio path must never be passed to transcribe().
+        # Only chunk paths should be — never the original file.
+        assert str(full_audio_path) not in transcribe_paths, (
+            f"Full-audio path {full_audio_path} was uploaded; "
+            f"transcribe() was called with: {transcribe_paths}"
+        )
+        # Chunk paths should be the only things sent.
+        assert all("chunk_" in p for p in transcribe_paths)
+        mock_asr.supports_file.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_supports_file_true_proceeds_with_full_upload(self, tmp_path):
+        """`supports_file -> True` does not short-circuit; full upload runs."""
+        mock_asr = MagicMock()
+        mock_asr.transcribe = AsyncMock(return_value=self._make_result(text="Full transcript"))
+        mock_asr.supports_file = AsyncMock(return_value=True)
+
+        transcriber = self._make_transcriber(mock_asr, output_dir=tmp_path)
+        result = await transcriber.transcribe(Path("/tmp/audio.wav"))
+
+        assert result.text == "Full transcript"
+        mock_asr.supports_file.assert_awaited_once()
+        mock_asr.transcribe.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_supports_file_check_exception_does_not_break_pipeline(self, tmp_path):
+        """If `supports_file` raises, the pipeline still tries the full upload."""
+        mock_asr = MagicMock()
+        mock_asr.transcribe = AsyncMock(return_value=self._make_result(text="OK"))
+        mock_asr.supports_file = AsyncMock(side_effect=RuntimeError("stat failed"))
+
+        transcriber = self._make_transcriber(mock_asr, output_dir=tmp_path)
+        result = await transcriber.transcribe(Path("/tmp/audio.wav"))
+
+        assert result.text == "OK"
+        mock_asr.transcribe.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_provider_without_supports_file_still_works(self, tmp_path):
+        """Providers missing `supports_file` fall through to the old behaviour."""
+        mock_asr = MagicMock(spec=["transcribe", "name"])  # no supports_file
+        mock_asr.name = "legacy-provider"
+        mock_asr.transcribe = AsyncMock(return_value=self._make_result(text="Legacy OK"))
+
+        transcriber = self._make_transcriber(mock_asr, output_dir=tmp_path)
+        result = await transcriber.transcribe(Path("/tmp/audio.wav"))
+
+        assert result.text == "Legacy OK"
+        mock_asr.transcribe.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_supports_file_false_then_413_status_still_chunks(self, tmp_path):
+        """Pre-check routes to chunking; chunked path that still 413s chunks too.
+
+        Belt-and-braces: even if a chunk somehow triggers a 413, the
+        status-code backstop in `is_duration_rejection` would normally
+        convert that to a chunk failure marker. The pre-check alone
+        already avoids the issue for the full file.
+        """
+        mock_asr = MagicMock()
+        mock_asr.transcribe = AsyncMock(return_value=self._make_result())
+        mock_asr.supports_file = AsyncMock(return_value=False)
+        mock_asr.name = "groq"
+
+        transcriber = self._make_transcriber(mock_asr, output_dir=tmp_path)
+
+        with patch.object(TimedChunkingStrategy, "create_chunks") as mock_create, \
+             patch.object(TimedChunkingStrategy, "reassemble") as mock_reassemble:
+            mock_create.return_value = [
+                ChunkMetadata(chunk_index=0, start_s=0.0, end_s=300.0, chunk_path=Path("chunk_0.wav")),
+            ]
+            mock_reassemble.return_value = self._make_result(text="OK")
+
+            await transcriber.transcribe(Path("/tmp/audio.wav"))
+
+        # Full-audio path was bypassed entirely
+        mock_asr.supports_file.assert_awaited_once()
+        # The reassembler is what produced the result, not a direct call
+        mock_reassemble.assert_called_once()

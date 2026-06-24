@@ -26,7 +26,7 @@ logger = get_logger(__name__)
 # Keywords that indicate a provider rejected the file due to duration/size limits
 DURATION_REJECTION_KEYWORDS = [
     "duration exceeded",
-    "duration exceeds", 
+    "duration exceeds",
     "file too large",
     "audio duration",
     "maximum duration",
@@ -37,11 +37,17 @@ DURATION_REJECTION_KEYWORDS = [
     "entity too large",
     "exceeds limit",
     "exceeds maximum",
+    "payload too large",
+    "413",
 ]
 
 
 def is_duration_rejection(error: ProviderError) -> bool:
     """Check if a provider error indicates file duration/size rejection.
+
+    Recognises both keyword-based matches in the error message and an
+    explicit HTTP 413 (Payload Too Large) status code, which Cloudflare
+    may surface as an HTML body without any of the duration keywords.
 
     Args:
         error: The provider error to check.
@@ -49,6 +55,8 @@ def is_duration_rejection(error: ProviderError) -> bool:
     Returns:
         True if the error indicates a duration/size rejection.
     """
+    if getattr(error, "status_code", None) == 413:
+        return True
     message = error.message.lower()
     return any(keyword in message for keyword in DURATION_REJECTION_KEYWORDS)
 
@@ -111,6 +119,25 @@ class Transcriber:
 
         # Get audio duration for cost estimation
         duration_s = self._get_audio_duration(audio_path)
+
+        # Pre-check if the provider can handle this file directly (size/format).
+        # If not, skip the full upload attempt and go straight to chunking —
+        # otherwise we burn time and bandwidth uploading 600 MB+ files only to
+        # be rejected with 413 Payload Too Large at the edge.
+        if hasattr(self.asr_provider, "supports_file"):
+            try:
+                can_handle = await self.asr_provider.supports_file(str(audio_path))
+            except Exception as exc:
+                logger.debug("supports_file check failed (%s); assuming yes", exc)
+                can_handle = True
+            if not can_handle:
+                provider_name = getattr(self.asr_provider, "name", type(self.asr_provider).__name__)
+                logger.info(
+                    "Provider %s cannot handle file directly "
+                    "(size/format), falling back to chunked processing",
+                    provider_name,
+                )
+                return await self._transcribe_chunks(audio_path, duration_s)
 
         # Try full audio first
         try:
