@@ -104,22 +104,106 @@ class TimedChunkingStrategy(ChunkingStrategy):
     Overlap ensures boundary safety — words split across chunks are
     captured in both segments, with confidence-based resolution during
     reassembly.
+
+    Each extracted chunk is checked against ``max_chunk_size_bytes``.
+    If a chunk exceeds the limit (e.g. due to unexpected bitrate after
+    ffmpeg downmix or multipart envelope overhead), the chunk is
+    re-extracted at half duration. This protects against 413 Payload
+    Too Large from size-limited providers like Groq (25 MB hard cap,
+    some users see ~20 MB effective).
     """
 
-    def __init__(self, chunk_duration_min: int = 20, overlap_s: int = 30):
+    SAMPLE_RATE = 16000
+    CHANNELS = 1
+    BYTES_PER_SAMPLE = 2
+    BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE
+    MAX_REDUCTION_ATTEMPTS = 3
+
+    def __init__(
+        self,
+        chunk_duration_min: int = 20,
+        overlap_s: int = 30,
+        max_chunk_size_bytes: int = 20 * 1024 * 1024,
+    ):
         """Initialize timed chunking strategy.
 
         Args:
             chunk_duration_min: Duration of each chunk in minutes.
             overlap_s: Overlap between consecutive chunks in seconds.
+            max_chunk_size_bytes: Hard ceiling per chunk file size.
+                When an extracted chunk exceeds this, the chunker
+                halves its duration and re-extracts. Default 20 MB
+                leaves safe headroom under Groq's 25 MB upload limit.
         """
         self.chunk_duration_s = chunk_duration_min * 60.0
         self.overlap_s = float(overlap_s)
+        self.max_chunk_size_bytes = int(max_chunk_size_bytes)
+
+    def _max_duration_for_size(self, max_bytes: int) -> float:
+        """Return max chunk duration that fits ``max_bytes`` at the downmix rate.
+
+        ffmpeg downmixes to 16 kHz mono s16 PCM = 32 KB/s, so:
+            max_seconds = max_bytes / (16000 * 1 * 2)
+        """
+        return max_bytes / float(self.BYTES_PER_SECOND)
+
+    def _extract_chunk(
+        self,
+        audio_path: Path,
+        start_s: float,
+        duration_s: float,
+        chunk_path: Path,
+    ) -> int:
+        """Extract a chunk via ffmpeg and return its on-disk size in bytes.
+
+        Returns 0 when ffmpeg fails or the output file is missing so
+        callers don't loop on transient extraction errors.
+        """
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            str(start_s),
+            "-i",
+            str(audio_path),
+            "-t",
+            str(duration_s),
+            "-ar", str(self.SAMPLE_RATE),
+            "-ac", str(self.CHANNELS),
+            "-sample_fmt", "s16",
+            str(chunk_path),
+        ]
+
+        logger.debug(
+            "Creating chunk: start=%.1fs duration=%.1fs -> %s",
+            start_s,
+            duration_s,
+            chunk_path,
+        )
+        logger.debug("ffmpeg command: %s", " ".join(cmd))
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            logger.warning(
+                "ffmpeg chunk extraction failed for %s: %s",
+                chunk_path.name,
+                result.stderr.strip(),
+            )
+            return 0
+
+        try:
+            return chunk_path.stat().st_size
+        except FileNotFoundError:
+            logger.warning("ffmpeg reported success but %s is missing", chunk_path)
+            return 0
 
     def create_chunks(self, audio_path: Path, duration_s: float) -> List[ChunkMetadata]:
         """Split audio into timed chunks with overlap.
 
-        Uses ffmpeg to extract each chunk as a separate WAV file.
+        Uses ffmpeg to extract each chunk as a separate WAV file. After
+        each extraction the chunk size is checked against
+        ``max_chunk_size_bytes`` and the chunk is re-extracted at half
+        duration when oversized.
 
         Args:
             audio_path: Path to the source audio file.
@@ -142,58 +226,76 @@ class TimedChunkingStrategy(ChunkingStrategy):
         chunk_dir = audio_path.parent / "chunks"
         chunk_dir.mkdir(parents=True, exist_ok=True)
 
+        size_cap_duration_s = self._max_duration_for_size(self.max_chunk_size_bytes)
         current_start = 0.0
         index = 0
 
         while current_start < duration_s:
-            current_end = min(current_start + self.chunk_duration_s, duration_s)
+            requested_duration = min(
+                self.chunk_duration_s, duration_s - current_start
+            )
+            current_end = current_start + requested_duration
             chunk_path = chunk_dir / f"chunk_{index}.wav"
 
-            # Extract chunk via ffmpeg
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-ss",
-                str(current_start),
-                "-i",
-                str(audio_path),
-                "-t",
-                str(current_end - current_start),
-                "-ar", "16000",
-                "-ac", "1",
-                "-sample_fmt", "s16",
-                str(chunk_path),
-            ]
+            # Cap initial attempt at the duration that fits the size budget.
+            duration_to_try = min(requested_duration, size_cap_duration_s)
 
-            logger.debug("Creating chunk %d: %.1fs-%.1fs", index, current_start, current_end)
-            logger.debug("ffmpeg command: %s", " ".join(cmd))
+            size_bytes = self._extract_chunk(
+                audio_path, current_start, duration_to_try, chunk_path
+            )
 
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode != 0:
+            reduction_attempts = 0
+            while (
+                size_bytes > self.max_chunk_size_bytes
+                and reduction_attempts < self.MAX_REDUCTION_ATTEMPTS
+                and duration_to_try > 1.0
+            ):
                 logger.warning(
-                    "ffmpeg chunk extraction failed for chunk %d: %s",
+                    "Chunk %d exceeds size limit (%.2f MB > %.2f MB) — "
+                    "re-extracting at half duration",
                     index,
-                    result.stderr.strip(),
+                    size_bytes / (1024 * 1024),
+                    self.max_chunk_size_bytes / (1024 * 1024),
+                )
+                duration_to_try = duration_to_try / 2.0
+                size_bytes = self._extract_chunk(
+                    audio_path, current_start, duration_to_try, chunk_path
+                )
+                reduction_attempts += 1
+
+            if size_bytes > self.max_chunk_size_bytes:
+                logger.warning(
+                    "Chunk %d still %.2f MB after %d reductions — keeping as-is, "
+                    "transcription may fail with 413",
+                    index,
+                    size_bytes / (1024 * 1024),
+                    self.MAX_REDUCTION_ATTEMPTS,
                 )
 
+            actual_end = current_start + duration_to_try
             chunks.append(
                 ChunkMetadata(
                     chunk_index=index,
                     start_s=current_start,
-                    end_s=current_end,
+                    end_s=actual_end,
                     chunk_path=chunk_path,
                 )
             )
 
             # Break if we've reached the end of the audio
-            if current_end >= duration_s:
+            if actual_end >= duration_s:
                 break
 
             # Next chunk starts with overlap
-            current_start = current_end - self.overlap_s
+            current_start = actual_end - self.overlap_s
             index += 1
 
-        logger.info("Created %d chunks from %.1fs audio", len(chunks), duration_s)
+        logger.info(
+            "Created %d chunks from %.1fs audio (max %.2f MB/chunk)",
+            len(chunks),
+            duration_s,
+            self.max_chunk_size_bytes / (1024 * 1024),
+        )
         return chunks
 
     def reassemble(

@@ -25,6 +25,12 @@ max_budget_usd: 5.00
 # We use 5 min as a conservative ceiling that leaves headroom for multipart
 # form overhead, JSON encoding, and any container/metadata bloat — never
 # risking a 413 Payload Too Large response from Groq.
+#
+# The chunker is also size-aware: if an extracted chunk exceeds the
+# configured size cap (20 MB for Groq — e.g. because the source has
+# higher-than-expected bitrate after ffmpeg downmix), it auto-reduces
+# the chunk duration and re-extracts. This protects against 413 errors
+# even on unusual audio sources.
 chunk_duration_minutes: 5
 chunk_overlap_seconds: 5
 keep_checkpoints: true

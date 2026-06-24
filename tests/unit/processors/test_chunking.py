@@ -115,7 +115,12 @@ class TestTimedChunkingStrategy:
 
     def test_produces_correct_chunk_count_for_45min_audio(self, mock_run_for_chunking):
         """45min audio with 20min chunks produces 3 chunks."""
-        strategy = TimedChunkingStrategy(chunk_duration_min=20, overlap_s=30)
+        # Set a very high size cap so the chunker honors chunk_duration_min
+        # instead of being clamped by the default 20 MB ceiling — this test
+        # is about timing math, not size enforcement.
+        strategy = TimedChunkingStrategy(
+            chunk_duration_min=20, overlap_s=30, max_chunk_size_bytes=10 * 1024 * 1024 * 1024
+        )
         audio_path = Path("/tmp/audio.wav")
         duration_s = 45 * 60  # 2700 seconds
 
@@ -188,6 +193,139 @@ class TestTimedChunkingStrategy:
 
         for i, meta in enumerate(chunks):
             assert meta.chunk_index == i
+
+    def test_max_chunk_size_default_is_20mb(self):
+        """Default size cap is 20 MB (safe headroom under Groq 25 MB limit)."""
+        strategy = TimedChunkingStrategy()
+        assert strategy.max_chunk_size_bytes == 20 * 1024 * 1024
+
+    def test_max_duration_for_size_matches_ffmpeg_downmix(self):
+        """Size cap translates to duration via 16 kHz mono s16 = 32 KB/s."""
+        strategy = TimedChunkingStrategy(max_chunk_size_bytes=20 * 1024 * 1024)
+        # 20 MB / 32 KB/s = 655.36 s ≈ 10.92 min
+        assert strategy._max_duration_for_size(20 * 1024 * 1024) == pytest.approx(655.36, rel=1e-3)
+
+    @patch("src.processors.chunking.subprocess.run")
+    def test_oversized_chunk_is_re_extracted_at_half_duration(self, mock_run, tmp_path):
+        """If the extracted chunk exceeds max_chunk_size_bytes, the chunker
+        halves duration and re-extracts until the chunk fits the budget."""
+        call_log: list[tuple[Path, float]] = []
+
+        def fake_ffmpeg(*args, **kwargs):
+            cmd = args[0]
+            t_idx = cmd.index("-t")
+            duration_s = float(cmd[t_idx + 1])
+            output_path = Path(cmd[-1])
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+
+            call_log.append((output_path, duration_s))
+
+            # Simulate a high-bitrate source: 5 MB per minute of audio,
+            # so the requested duration maps directly to a file size that
+            # likely exceeds the 5 MB cap, forcing the chunker to halve
+            # duration until the chunk fits.
+            chunk_size_mb = duration_s / 60 * 5  # 5 MB per minute
+            output_path.write_bytes(b"\x00" * int(chunk_size_mb * 1024 * 1024))
+            return MagicMock(returncode=0, stderr="")
+
+        mock_run.side_effect = fake_ffmpeg
+
+        strategy = TimedChunkingStrategy(
+            chunk_duration_min=5,
+            overlap_s=5,
+            max_chunk_size_bytes=5 * 1024 * 1024,  # 5 MB cap
+        )
+        audio_path = tmp_path / "audio.wav"
+        audio_path.touch()
+
+        # Use enough total duration to enter the chunking loop (must be
+        # strictly longer than chunk_duration_min=5 to bypass the short-audio
+        # fast path).
+        chunks = strategy.create_chunks(audio_path, 10 * 60)
+
+        # Multiple ffmpeg calls were made for at least one chunk — the first
+        # call exceeded the cap and triggered reductions.
+        first_chunk_path = chunks[0].chunk_path
+        attempts_for_first = [d for (p, d) in call_log if p == first_chunk_path]
+        assert len(attempts_for_first) >= 2
+        # Each reduction halves the duration
+        assert attempts_for_first[-1] < attempts_for_first[0]
+        assert attempts_for_first[-1] == pytest.approx(
+            attempts_for_first[0] / (2 ** (len(attempts_for_first) - 1)), rel=1e-3
+        )
+        # The chunk's actual end_s reflects the duration that finally fit
+        assert chunks[0].end_s - chunks[0].start_s == pytest.approx(
+            attempts_for_first[-1], rel=1e-3
+        )
+
+    @patch("src.processors.chunking.subprocess.run")
+    def test_undersized_chunk_is_not_re_extracted(self, mock_run, tmp_path):
+        """A chunk that fits the size cap on the first attempt is not re-extracted."""
+        call_log: list[tuple[Path, float]] = []
+
+        def fake_ffmpeg(*args, **kwargs):
+            cmd = args[0]
+            t_idx = cmd.index("-t")
+            duration_s = float(cmd[t_idx + 1])
+            output_path = Path(cmd[-1])
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            call_log.append((output_path, duration_s))
+            # Tiny files (1 KB per minute), so any normal-duration chunk fits
+            # comfortably under the 10 MB cap on the first try.
+            output_path.write_bytes(b"\x00" * 1024)
+            return MagicMock(returncode=0, stderr="")
+
+        mock_run.side_effect = fake_ffmpeg
+
+        strategy = TimedChunkingStrategy(
+            chunk_duration_min=5,
+            overlap_s=5,
+            max_chunk_size_bytes=10 * 1024 * 1024,
+        )
+        audio_path = tmp_path / "audio.wav"
+        audio_path.touch()
+
+        chunks = strategy.create_chunks(audio_path, 10 * 60)
+
+        # Every chunk was extracted exactly once (no reductions)
+        unique_paths = {p for (p, _) in call_log}
+        assert len(unique_paths) == len(chunks)
+        assert len(call_log) == len(chunks)
+
+    @patch("src.processors.chunking.subprocess.run")
+    def test_size_cap_clamps_initial_duration_too(self, mock_run, tmp_path):
+        """When chunk_duration_min produces a duration larger than the size
+        cap allows, the chunker caps the initial attempt at the size-driven
+        duration instead of always requesting the full chunk_duration."""
+        call_log: list[float] = []
+
+        def fake_ffmpeg(*args, **kwargs):
+            cmd = args[0]
+            t_idx = cmd.index("-t")
+            duration_s = float(cmd[t_idx + 1])
+            output_path = Path(cmd[-1])
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            call_log.append(duration_s)
+            # Tiny files: 32 KB/s exactly, so duration → size mapping is exact
+            output_path.write_bytes(b"\x00" * int(duration_s * 32000))
+            return MagicMock(returncode=0, stderr="")
+
+        mock_run.side_effect = fake_ffmpeg
+
+        # 10 min requested but size cap of 4 MB → ~131 s ≈ 2.18 min
+        strategy = TimedChunkingStrategy(
+            chunk_duration_min=10,
+            overlap_s=5,
+            max_chunk_size_bytes=4 * 1024 * 1024,
+        )
+        audio_path = tmp_path / "audio.wav"
+        audio_path.touch()
+
+        chunks = strategy.create_chunks(audio_path, 20 * 60)
+
+        # First call duration must be the size-cap ceiling, not 600 s
+        assert call_log[0] == pytest.approx(4 * 1024 * 1024 / 32000, rel=1e-3)
+        assert len(chunks) >= 2  # We had to split into multiple chunks
 
 
 class TestTimedChunkingReassembly:

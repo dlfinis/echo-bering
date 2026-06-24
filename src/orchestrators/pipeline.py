@@ -309,7 +309,8 @@ class PipelineOrchestrator:
                 from src.processors.chunking import TimedChunkingStrategy
                 chunking_strategy = TimedChunkingStrategy(
                     chunk_duration_min=chunk_duration_minutes,
-                    overlap_s=self.config.chunk_overlap_seconds
+                    overlap_s=self.config.chunk_overlap_seconds,
+                    max_chunk_size_bytes=self._get_optimal_max_chunk_size(self.config.asr_provider),
                 )
                 
                 transcriber = Transcriber(
@@ -422,6 +423,34 @@ class PipelineOrchestrator:
         duration = provider_durations.get(provider, 20)
         logger.info("Using optimal chunk duration for %s: %d minutes", provider, duration)
         return duration
+
+    def _get_optimal_max_chunk_size(self, provider: str) -> int:
+        """Get per-chunk file-size ceiling based on provider upload limit.
+
+        Leaves safe headroom under the provider's hard limit. The chunker
+        auto-reduces any chunk that exceeds this when ffmpeg's downmix
+        produces a bigger file than predicted (high-bitrate sources) or
+        when the multipart envelope pushes the payload over the limit.
+
+        Args:
+            provider: ASR provider name.
+
+        Returns:
+            Maximum chunk size in bytes.
+        """
+        provider_max_bytes = {
+            "groq": 20 * 1024 * 1024,        # 25 MB hard limit, 20 MB safe
+            "assemblyai": 100 * 1024 * 1024, # Generous upload window
+            "openai": 24 * 1024 * 1024,      # 25 MB Whisper limit
+            "mlx": 500 * 1024 * 1024,        # Local processing — generous
+        }
+        max_bytes = provider_max_bytes.get(provider, 20 * 1024 * 1024)
+        logger.info(
+            "Using max chunk size for %s: %.1f MB",
+            provider,
+            max_bytes / (1024 * 1024),
+        )
+        return max_bytes
 
     async def _validate_provider_setup(self):
         """Validate provider credentials and configuration before processing.
